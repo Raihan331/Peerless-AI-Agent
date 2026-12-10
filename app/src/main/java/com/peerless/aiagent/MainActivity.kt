@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.telephony.SmsManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -58,7 +57,7 @@ class MainActivity : AppCompatActivity() {
         etApiKey.setText(prefs.getString("gemini_api_key", ""))
         refreshLogView()
 
-        requestPermissionsIfNeeded()
+        requestAllDevicePermissions()
 
         btnSaveKey.setOnClickListener {
             val key = etApiKey.text.toString().trim()
@@ -98,7 +97,6 @@ class MainActivity : AppCompatActivity() {
 
             val delayMinutes = delayStr.toLongOrNull() ?: 0L
 
-            // যদি 0 মিনিট দেওয়া হয়, তবে সরাসরি এখনই রান করবে (WorkManager-এর অপেক্ষা ছাড়া)
             if (delayMinutes == 0L) {
                 appendLog("[RUNNING NOW...] $prompt")
                 runTaskDirectly(apiKey, prompt)
@@ -116,7 +114,6 @@ class MainActivity : AppCompatActivity() {
                 appendLog("[SCHEDULED - ${delayMinutes}m] $prompt")
             }
 
-            // যদি রিপিট চেকবক্সে টিক দেওয়া থাকে, তবে প্রতি ১৫ মিনিট পরপর চলতে থাকবে
             if (cbRepeat.isChecked) {
                 val inputData = Data.Builder()
                     .putString("TASK_PROMPT", prompt)
@@ -142,13 +139,27 @@ class MainActivity : AppCompatActivity() {
     private fun runTaskDirectly(apiKey: String, taskPrompt: String) {
         thread {
             val systemInstruction = """
-                You are an autonomous Android AI Agent. Analyze the user's task and decide the exact action.
+                You are an all-in-one autonomous Android AI Agent capable of controlling the user's phone.
+                Analyze the user's request and map it to one of these exact actions:
+                1. "SEND_SMS": target = phone number, content = message text
+                2. "MAKE_CALL": target = phone number
+                3. "OPEN_WHATSAPP": target = phone number, content = message text
+                4. "SET_ALARM": num1 = hour (0-23), num2 = minute (0-59), content = alarm label
+                5. "SET_TIMER": num1 = total seconds, content = timer label
+                6. "OPEN_APP": target = app name (e.g., YouTube, bKash, Facebook, Camera, WhatsApp, Chrome)
+                7. "WEB_SEARCH": target = "youtube" or "google", content = search query
+                8. "TOGGLE_TORCH": target = "on" or "off"
+                9. "OPEN_SETTINGS": target = "wifi", "bluetooth", "display", "battery", "location", or "general"
+                10. "NOTIFY_RESULT": title = short title, content = full answer/response
+
                 Return ONLY valid JSON without markdown formatting:
                 {
-                  "action": "SEND_SMS" or "NOTIFY_RESULT",
-                  "phone_number": "phone number if action is SEND_SMS, else empty",
-                  "title": "Short title for notification",
-                  "content": "The actual SMS message text OR the detailed answer/result for the user"
+                  "action": "ACTION_NAME",
+                  "target": "string target",
+                  "content": "string content or answer",
+                  "title": "short title",
+                  "num1": 0,
+                  "num2": 0
                 }
             """.trimIndent()
 
@@ -184,21 +195,11 @@ class MainActivity : AppCompatActivity() {
 
                     val cleanJson = aiResponseText.replace("```json", "").replace("```", "").trim()
                     val decision = JSONObject(cleanJson)
-                    val action = decision.optString("action", "NOTIFY_RESULT")
-                    val phone = decision.optString("phone_number", "")
-                    val title = decision.optString("title", "AI Agent Task Done")
-                    val content = decision.optString("content", aiResponseText)
 
                     runOnUiThread {
-                        if (action == "SEND_SMS" && phone.isNotBlank()) {
-                            val smsManager = getSystemService(SmsManager::class.java)
-                            smsManager.sendTextMessage(phone, null, content, null, null)
-                            appendLog("[DONE - SMS] To $phone: $content")
-                            showDirectNotification("AI Agent: SMS Sent", "To $phone: $content")
-                        } else {
-                            appendLog("[DONE] $title: $content")
-                            showDirectNotification(title, content)
-                        }
+                        val resultSummary = DeviceActionExecutor.execute(this, decision)
+                        appendLog("[DONE] $resultSummary")
+                        showDirectNotification("AI Agent Completed", resultSummary)
                     }
                 }
             } catch (e: Exception) {
@@ -252,8 +253,12 @@ class MainActivity : AppCompatActivity() {
         tvLogs.text = prefs.getString("agent_logs", "কোনো টাস্ক এখনো রান হয়নি...")
     }
 
-    private fun requestPermissionsIfNeeded() {
-        val perms = mutableListOf(Manifest.permission.SEND_SMS)
+    private fun requestAllDevicePermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.CAMERA
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }

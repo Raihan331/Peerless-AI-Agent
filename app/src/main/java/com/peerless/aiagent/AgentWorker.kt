@@ -28,7 +28,12 @@ class AgentWorker(appContext: Context, workerParams: WorkerParameters) :
     override fun doWork(): Result {
         val taskPrompt = inputData.getString("TASK_PROMPT") ?: return Result.failure()
         val prefs = applicationContext.getSharedPreferences("AgentPrefs", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("gemini_api_key", "") ?: return Result.failure()
+        val apiKey = prefs.getString("gemini_api_key", "") ?: ""
+
+        if (apiKey.isEmpty()) {
+            logMessage("[ERROR] API Key পাওয়া যায়নি!")
+            return Result.failure()
+        }
 
         val systemInstruction = """
             You are an autonomous Android AI Agent. Analyze the user's task and decide the exact action.
@@ -41,10 +46,15 @@ class AgentWorker(appContext: Context, workerParams: WorkerParameters) :
             }
         """.trimIndent()
 
-        val aiResponseText = callGemini(apiKey, "$systemInstruction\n\nUser Task: $taskPrompt")
-            ?: return Result.retry()
+        val (aiResponseText, errorMsg) = callGemini(apiKey, "$systemInstruction\n\nUser Task: $taskPrompt")
 
-        try {
+        if (aiResponseText == null) {
+            logMessage("[API ERROR] $errorMsg")
+            showNotification("AI Agent Error", errorMsg ?: "Unknown API Error")
+            return Result.failure()
+        }
+
+        return try {
             val cleanJson = aiResponseText.replace("```json", "").replace("```", "").trim()
             val decision = JSONObject(cleanJson)
             val action = decision.optString("action", "NOTIFY_RESULT")
@@ -52,29 +62,25 @@ class AgentWorker(appContext: Context, workerParams: WorkerParameters) :
             val title = decision.optString("title", "AI Agent Task Done")
             val content = decision.optString("content", aiResponseText)
 
-            var executionSummary = ""
-
             if (action == "SEND_SMS" && phone.isNotBlank()) {
                 val smsManager = applicationContext.getSystemService(SmsManager::class.java)
                 smsManager.sendTextMessage(phone, null, content, null, null)
-                executionSummary = "SMS Sent to $phone: $content"
+                logMessage("[DONE - SMS] To $phone: $content")
                 showNotification("AI Agent: SMS Sent", "To $phone: $content")
             } else {
-                executionSummary = "Completed: $title -> $content"
+                logMessage("[DONE] $title: $content")
                 showNotification(title, content)
             }
 
-            val oldLogs = prefs.getString("agent_logs", "") ?: ""
-            prefs.edit().putString("agent_logs", "[DONE] $executionSummary\n\n$oldLogs").apply()
-
-            return Result.success()
+            Result.success()
         } catch (e: Exception) {
+            logMessage("[DONE - RAW] $aiResponseText")
             showNotification("AI Agent Result", aiResponseText)
-            return Result.success()
+            Result.success()
         }
     }
 
-    private fun callGemini(apiKey: String, fullPrompt: String): String? {
+    private fun callGemini(apiKey: String, fullPrompt: String): Pair<String?, String?> {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
 
         val textPart = JSONObject().put("text", fullPrompt)
@@ -87,18 +93,28 @@ class AgentWorker(appContext: Context, workerParams: WorkerParameters) :
 
         return try {
             client.newCall(request).execute().use { response ->
-                val respStr = response.body?.string() ?: return null
+                val respStr = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    return Pair(null, "HTTP ${response.code}: $respStr")
+                }
                 val json = JSONObject(respStr)
-                json.getJSONArray("candidates")
+                val text = json.getJSONArray("candidates")
                     .getJSONObject(0)
                     .getJSONObject("content")
                     .getJSONArray("parts")
                     .getJSONObject(0)
                     .getString("text")
+                Pair(text, null)
             }
         } catch (e: Exception) {
-            null
+            Pair(null, e.message ?: "Network error")
         }
+    }
+
+    private fun logMessage(msg: String) {
+        val prefs = applicationContext.getSharedPreferences("AgentPrefs", Context.MODE_PRIVATE)
+        val oldLogs = prefs.getString("agent_logs", "") ?: ""
+        prefs.edit().putString("agent_logs", "$msg\n\n$oldLogs").apply()
     }
 
     private fun showNotification(title: String, message: String) {
